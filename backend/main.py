@@ -5,18 +5,23 @@ import json
 import logging
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import settings
-from .db import connection, init_db, close_db
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
+
+from .db import connection, init_db, close_db, open_pool
 from .security import (
     COOKIE_NAME,
     create_session,
@@ -129,10 +134,48 @@ def _seed_agencies_and_admin() -> None:
         conn.commit()
 
 
+DB_UNAVAILABLE_MESSAGE = (
+    "El servicio no puede conectarse a la base de datos en este momento. "
+    "Intenta nuevamente en unos minutos o comunícate con COLUA al +502 7795-7795."
+)
+_db_state = {"ready": False}
+_db_lock = threading.Lock()
+
+
+def _initialize_database() -> bool:
+    with _db_lock:
+        if _db_state["ready"]:
+            return True
+        try:
+            init_db()
+            _seed_agencies_and_admin()
+            _db_state["ready"] = True
+            logger.info("PostgreSQL inicializado correctamente")
+        except Exception:
+            logger.exception("No fue posible inicializar PostgreSQL; se reintentará en 30 segundos")
+        return _db_state["ready"]
+
+
+def _retry_database_init() -> None:
+    while not _db_state["ready"]:
+        time.sleep(30)
+        _initialize_database()
+
+
 @app.on_event("startup")
 def startup() -> None:
-    init_db()
-    _seed_agencies_and_admin()
+    # El servicio arranca aunque PostgreSQL no esté disponible, para responder
+    # con un error claro y reintentar en segundo plano en vez de quedar caído.
+    open_pool()
+    if not _initialize_database():
+        threading.Thread(target=_retry_database_init, name="db-init-retry", daemon=True).start()
+
+
+@app.exception_handler(PoolTimeout)
+@app.exception_handler(OperationalError)
+async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Base de datos no disponible en %s: %s", request.url.path, exc)
+    return JSONResponse(status_code=503, content={"ok": False, "detail": DB_UNAVAILABLE_MESSAGE})
 
 
 @app.on_event("shutdown")
@@ -398,8 +441,16 @@ class AdminResetPasswordIn(BaseModel):
     new_password: str = Field(min_length=10, max_length=200)
 
 
+@app.get("/api/live")
+def live():
+    """Indica que el proceso responde, sin depender de la base de datos."""
+    return {"ok": True, "database": "ready" if _db_state["ready"] else "unavailable"}
+
+
 @app.get("/api/health")
 def health():
+    if not _db_state["ready"]:
+        return JSONResponse(status_code=503, content={"ok": False, "detail": DB_UNAVAILABLE_MESSAGE})
     with connection() as conn:
         docs = conn.execute("SELECT COUNT(*) AS n FROM rag_documents WHERE active=TRUE").fetchone()["n"]
         chunks = conn.execute("SELECT COUNT(*) AS n FROM rag_chunks").fetchone()["n"]

@@ -5,13 +5,22 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from .config import settings
 
+# Tiempos límite cortos: si PostgreSQL no responde, las peticiones fallan en
+# segundos con un error claro en lugar de dejar el chat cargando indefinidamente.
 pool = ConnectionPool(
     conninfo=settings.database_url,
     min_size=1,
     max_size=12,
-    kwargs={"row_factory": dict_row},
+    kwargs={"row_factory": dict_row, "connect_timeout": 10},
+    timeout=15,
     open=False,
 )
+
+
+def open_pool() -> None:
+    """Abre el pool sin bloquear el arranque; se reconecta solo cuando la base vuelve."""
+    if pool.closed:
+        pool.open(wait=False)
 
 
 @contextmanager
@@ -21,7 +30,7 @@ def connection():
 
 
 def init_db() -> None:
-    pool.open(wait=True)
+    open_pool()
     with connection() as conn:
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         conn.execute(
