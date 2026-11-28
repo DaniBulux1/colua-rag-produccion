@@ -78,6 +78,13 @@ async function loadAgencies(){
   populateAdvisorAgencyFilter();
 }
 
+// Si la carga inicial falló (por ejemplo, con la base de datos caída), reintenta al necesitarlas
+async function ensureAgenciesLoaded(){
+  if(AGENCIES.length) return true;
+  try{ await loadAgencies(); }catch(_){ }
+  return AGENCIES.length>0;
+}
+
 async function refreshPrequalifications(){
   if(!CURRENT_USER){ PREQUAL_CACHE=[]; return PREQUAL_CACHE; }
   const data=await apiFetch('/api/prequalifications');
@@ -2534,6 +2541,7 @@ function populateAdminAgencySelect(){
 
 async function renderAdminUsers(){
   if(!CURRENT_USER || CURRENT_USER.role!=='administrador' || !$('adminUsersRows')) return;
+  await ensureAgenciesLoaded();
   populateAdminAgencySelect();
   try{
     const data=await apiFetch('/api/admin/users');
@@ -2686,8 +2694,12 @@ async function bootstrapApplication(){
   try{
     await loadAgencies();
     populateAdminAgencySelect();
+    if(loginError.dataset.connectionError){ loginError.textContent=''; delete loginError.dataset.connectionError; }
   }catch(error){
-    loginError.textContent='No fue posible conectar con el servidor de COLUA.';
+    loginError.textContent='No fue posible conectar con el servidor de COLUA. Reintentando...';
+    loginError.dataset.connectionError='1';
+    // Si mientras tanto ya inició sesión, solo faltan las agencias
+    window.setTimeout(()=> CURRENT_USER ? ensureAgenciesLoaded() : bootstrapApplication(),15000);
     return;
   }
 
